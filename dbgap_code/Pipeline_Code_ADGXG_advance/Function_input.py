@@ -1,9 +1,13 @@
 import numpy as np
 import pandas as pd
+import fastg
 import pgenlib
 from scipy.sparse.linalg import svds
 from concurrent.futures import ThreadPoolExecutor
 import scipy.sparse.linalg as spla
+import numba
+from numba import njit, prange
+
 
 def read_psam_iids(pgen_prefix):
     """IIDs in pgen row order, from <pgen_prefix>.psam.
@@ -66,7 +70,7 @@ def build_covariate_table(cov_file, trait):
     df_reg[PC_list] *= np.sqrt(df_reg.shape[0])
     df_reg['const'] = 1
     df_reg.drop(['FID', 'IID'], axis=1, inplace=True)
-    return df_reg.astype(dtype=np.float32)
+    return df_reg.astype(dtype=np.float64)
 
 
 def select_samples(iids, y_all, df_reg):
@@ -110,39 +114,6 @@ def select_samples(iids, y_all, df_reg):
     if np.linalg.matrix_rank(X) < X.shape[1]:
         raise ValueError('covariate matrix X is rank deficient in the fit samples')
     return rows, y, X, list(temp_df_reg.columns)
-
-def read_genotype_chroms(pgen_prefixes, rows, iids):
-    """Hard calls of all variants of one or more chromosomes, side by side.
-
-    pgen_prefixes: one prefix per chromosome, in the column order wanted.
-    Every .psam must list exactly iids (same samples, same order), otherwise
-    rows would point to different people in different files.
-
-    Returns (G, snp_chrom, snp_idx):
-      G          (len(rows), total m) int8: 0/1/2, -9 missing; row i = pgen row rows[i]
-      snp_chrom  for each column, the position of its chromosome in pgen_prefixes
-      snp_idx    for each column, its 0-based row in that chromosome's .pvar
-    """
-    m_list = []
-    for prefix in pgen_prefixes:
-        if not np.array_equal(read_psam_iids(prefix), iids):
-            raise ValueError('%s.psam does not match iids' % prefix)
-        reader = pgenlib.PgenReader((prefix + '.pgen').encode())
-        m_list.append(reader.get_variant_ct())
-        reader.close()
-
-    buf = np.empty((sum(m_list), len(rows)), dtype=np.int8)
-    start = 0
-    for prefix, m in zip(pgen_prefixes, m_list):
-        reader = pgenlib.PgenReader((prefix + '.pgen').encode(),
-                                    sample_subset=rows.astype(np.uint32))
-        reader.read_range(0, m, buf[start:start + m])
-        reader.close()
-        start += m
-
-    snp_chrom = np.repeat(np.arange(len(pgen_prefixes)), m_list)
-    snp_idx = np.concatenate([np.arange(m) for m in m_list])
-    return buf.T, snp_chrom, snp_idx
 
 
 def read_pvar_ids(pgen_prefix):
@@ -193,262 +164,345 @@ def read_gene_sets(gene_table_files, pgen_prefixes, snp_chrom_kept, snp_idx_kept
     return gene_ids, gene_sets
 
 
-def gxg_kernel(G, gene_sets, r=9999, c=None, n_threads=1, pack_cols=512):
-    """Within-gene additive-by-additive kernel as a LinearOperator W.  ('GxG')
 
-        W = 1/(2 P c) * sum_g [ Kt_g o K_g - Dt_g Dt_g' ]
-        K_g = Z_g Z_g',  Zt_g = rank-r truncation of Z_g (truncated SVD),  Kt_g = Zt_g Zt_g',
-        Dt_g = Zt_g o Z_g
-    Kt_g o K_g = sum_{j,k} g_jk g_jk' with g_jk = zt_j o z_k, and Dt_g Dt_g' is exactly its
-    j = k part, so each gene gives sum_{j != k} g_jk g_jk' >= 0: W is PSD for every r.
-    With r >= m_g, Zt_g = Z_g, Dt_g = Z_g o Z_g, and gene g gives exactly
-    2 * sum_{j<k} h_jk h_jk', h_jk = z_j o z_k.
-    Z_g = HWE-standardized G[:, gene_sets[g]], (g - 2p) / sqrt(2pq), rebuilt from G
-    on every apply; nothing n-sized is stored.  With the leading r singular
-    triplets of Z_g (Z_g' Z_g is never formed), lam_s = sigma_s^2, right singular
-    vectors V_r: Q_g = Z_g V_r = [sqrt(lam_s) q_s]_s, Kt_g = Q_g Q_g', Zt_g = Q_g V_r'.
-    A_g = [sqrt(lam_s) q_s o Z_g]_s gives (Kt_g o K_g) B = A_g (A_g' B).
-    P = sum_g m_g (m_g - 1) / 2 over the used SNPs.
-    c: divisor; None = c-hat = 1 + (1/P) sum_g sum_{a<b} R_ab s_a s_b,
-       R_g = Z_g' Z_g / n, s_a = mean(z_a^3)  (third-moment plug-in for mean Var(z_a z_b)).
-    Monomorphic SNPs are dropped from their genes; genes left with < 2 SNPs are dropped.
 
-    Apply (packed): the columns of A_g (sign +1) and Dt_g (sign -1) of consecutive genes are
-    written straight into one (pack_cols, n) float32 buffer, stored SNP-major so every write
-    is contiguous; when the next piece does not fit, acc += H ((H' B) * sign).
-    Each thread allocates its buffers (H, Z, Q, product) once per apply.
 
-    G: (n, m) int8 with no missing calls.  gene_sets: from read_gene_sets on this G.
-    Returns W: (n, n) LinearOperator, symmetric (rmatvec = matvec); W @ B for (n,) or (n, k).
-    Attributes W.P, W.n_genes, W.rank (r_g per gene), W.c.
+
+######new framework
+
+def read_packed_chroms(pgen_prefixes, rows, iids, chunk=2000, encoding='ternary'):
+    """Hard calls of one or more chromosomes, packed for fastg, without ever holding the int8 matrix.
+
+    Replaces read_genotype_chroms + fill_missing_rounded_mean: each chromosome is read in
+    chunks of `chunk` SNPs; in every chunk a missing call (-9) becomes the rounded mean of
+    its SNP (the same rule as fill_missing_rounded_mean), then the chunk is written into P.
+    Peak memory is P plus two chunks of len(rows) x chunk int8.
+
+    pgen_prefixes: one prefix per chromosome, in the column order wanted.
+    Every .psam must list exactly iids (same samples, same order).
+
+    Returns (P, snp_chrom, snp_idx):
+      P          fastg.PackedGenotypes, len(rows) x total m; row i = pgen row rows[i]
+      snp_chrom  for each column, the position of its chromosome in pgen_prefixes
+      snp_idx    for each column, its 0-based row in that chromosome's .pvar
     """
-    n = G.shape[0]
+    m_list = []
+    for prefix in pgen_prefixes:
+        if not np.array_equal(read_psam_iids(prefix), iids):
+            raise ValueError('%s.psam does not match iids' % prefix)
+        reader = pgenlib.PgenReader((prefix + '.pgen').encode())
+        m_list.append(reader.get_variant_ct())
+        reader.close()
 
-    def setup(cols):
-        cols = np.asarray(cols)
-        p = G[:, cols].mean(axis=0, dtype=np.float64) / 2
-        ok = (p > 0) & (p < 1)
-        cols, p = cols[ok], p[ok]
-        if len(cols) < 2:
-            return None
-        ctr = (2 * p).astype(np.float32)
-        scl = (1 / np.sqrt(2 * p * (1 - p))).astype(np.float32)
-        Z = (G[:, cols].astype(np.float32) - ctr) * scl
-        Zd = Z.astype(np.float64)
-        mg = Zd.shape[1]
+    n = len(rows)
+    P = fastg.PackedGenotypes.empty(n, sum(m_list), encoding=encoding)
+    buf = np.empty((chunk, n), dtype=np.int8)               # variant-major, as pgenlib fills it
+    col = 0                                                 # next column of P
+    for prefix, m in zip(pgen_prefixes, m_list):
+        reader = pgenlib.PgenReader((prefix + '.pgen').encode(),
+                                    sample_subset=rows.astype(np.uint32))
+        for a in range(0, m, chunk):
+            k = min(chunk, m - a)
+            b = buf[:k]
+            reader.read_range(a, a + k, b)
+            obs = b >= 0                                    # missing calls are -9
+            mu0 = np.where(obs, b, 0).sum(axis=1, dtype=np.int64) / obs.sum(axis=1)
+            j_na, i_na = np.nonzero(~obs)
+            b[j_na, i_na] = np.rint(mu0[j_na]).astype(np.int8)
+            P.write(col, np.ascontiguousarray(b.T))         # (n, k); chunks need not align with words
+            col += k
+        reader.close()
 
-        s = (Zd * Zd * Zd).mean(axis=0)
-        Zs = Zd @ s
-        cross = (Zs @ Zs - (Zd * Zd).sum(axis=0) @ (s * s)) / n
+    snp_chrom = np.repeat(np.arange(len(pgen_prefixes)), m_list)
+    snp_idx = np.concatenate([np.arange(m) for m in m_list])
+    return P, snp_chrom, snp_idx
 
-        if r >= mg - 1:                                 # svds needs k < m_g: use the full SVD
-            _, sv, Vt = np.linalg.svd(Zd, full_matrices=False)
-        else:
-            _, sv, Vt = svds(Zd, k=r, v0=np.ones(mg))
-            idx = np.argsort(-sv)
-            sv, Vt = sv[idx], Vt[idx]
-        lam, V = sv ** 2, Vt.T
-        rg = min(r, int((lam > 1e-8 * lam[0]).sum()))
-        lam, V = lam[:rg], V[:, :rg]
-        T = (V / np.sqrt(lam)).astype(np.float32)       # Z T = [q_s]
-        sq = np.sqrt(lam).astype(np.float32)
-        Vr = V.astype(np.float32)                       # Q = Z V_r, Zt = Q V_r'
-        full = r >= mg                                  # no truncation: Zt_g = Z_g
-        sl = slice(cols[0], cols[-1] + 1) if np.all(np.diff(cols) == 1) else cols
-        return sl, ctr, scl, T, sq, Vr, cross, full
 
-    with ThreadPoolExecutor(n_threads) as ex:
-        genes = [g for g in ex.map(setup, gene_sets) if g is not None]
-    if not genes:
-        raise ValueError("no gene with >= 2 polymorphic SNPs")
-    m_g = np.array([len(g[1]) for g in genes])
-    r_g = np.array([g[3].shape[1] for g in genes])
-    P = int((m_g * (m_g - 1) // 2).sum())
-    if c is None:
-        c = 1.0 + sum(g[6] for g in genes) / (2.0 * P)
-        if not c > 0:
-            raise ValueError(f"c-hat = {c!r} is not positive; check the SNP filter")
+def additive_kernel(P, chunk_cols=16):
+    """K_A = Z Z' / m as an (n, n) LinearOperator on packed genotypes (fastg).
 
-    order = np.argsort(-(m_g * (r_g + 1)))
-    chunks = [order[t::n_threads] for t in range(n_threads)]
-    max_mg, max_rg = int(m_g.max()), int(r_g.max())
-    width = max(pack_cols, max_mg)                      # widest single piece must fit
+    Z = (G - 2p) / sqrt(2pq) (HWE standardization, p from the data), m = number of
+    polymorphic SNPs; monomorphic SNPs get weight 0.  K @ B for B of shape (n,) or (n, k).
+    A wide B is processed chunk_cols columns at a time: the result is the same and the
+    products stay in cache.  Threads: numba.set_num_threads.
+    """
+    Z = fastg.StandardizedOperator(P, scale="hwe")
+    n = Z.shape[0]
+    m_used = int((Z.scale > 0).sum())
 
     def f(B):
         B = np.asarray(B, dtype=np.float64)
         B2 = B.reshape(n, -1)
-        k = B2.shape[1]
-        B32 = B2.astype(np.float32)
+        out = np.empty_like(B2)
+        for a in range(0, B2.shape[1], chunk_cols):
+            out[:, a:a + chunk_cols] = Z @ (Z.T @ B2[:, a:a + chunk_cols])
+        out /= m_used
+        return out.reshape(B.shape)
 
-        def part(idx):
-            # SNP-major (transposed) buffers: every row is one n-vector, so all writes are contiguous
-            acc = np.zeros((n, k))
-            tmp = np.empty((n, k), dtype=np.float32)
-            Ht = np.empty((width, n), dtype=np.float32)          # packed columns of A_g / Dt_g, as rows
-            sgn = np.empty(width, dtype=np.float32)
-            Zt = np.empty((max_mg, n), dtype=np.float32)         # Z_g'
-            Qt = np.empty((max_rg, n), dtype=np.float32)         # (Z_g V_r)'
-            w = 0
+    op = spla.LinearOperator((n, n), matvec=f, matmat=f, rmatvec=f, rmatmat=f, dtype=np.float64)
+    op.m_used = m_used
+    return op
 
-            def flush(w):
-                Hw = Ht[:w]                                      # (w, n)
-                np.matmul(Hw.T, (Hw @ B32) * sgn[:w, None], out=tmp)
-                np.add(acc, tmp, out=acc)
 
-            for i in idx:
-                sl, ctr, scl, T, sq, Vr, _, full = genes[i]
-                mg, rg = len(ctr), T.shape[1]
-                Z = Zt[:mg]
-                Z[...] = G[:, sl].T                              # int8 -> float32 in place
-                Z -= ctr[:, None]
-                Z *= scl[:, None]
-                Q = Qt[:rg]
-                np.matmul(T.T, Z, out=Q)
-                Q *= sq[:, None]                                 # Q = (Z V_r)'
-                s_step = max(1, width // mg)
-                for a in range(0, rg, s_step):                   # A pieces, sign +1
-                    ns = min(s_step, rg - a)
-                    wp = ns * mg
-                    if w + wp > width:
-                        flush(w); w = 0
-                    np.multiply(Q[a:a + ns, None, :], Z[None, :, :],
-                                out=Ht[w:w + wp].reshape(ns, mg, n))
-                    sgn[w:w + wp] = 1.0
-                    w += wp
-                if w + mg > width:                               # D piece, sign -1
-                    flush(w); w = 0
-                Dv = Ht[w:w + mg]
-                if full:
-                    np.multiply(Z, Z, out=Dv)
-                else:
-                    np.matmul(Vr, Q, out=Dv)                     # Zt' = V_r Q'
-                    Dv *= Z                                      # Dt' = Zt' o Z'
-                sgn[w:w + mg] = -1.0
-                w += mg
+def code_values(P):
+    """Per-SNP values of the additive and the dominance code, for fastg.CodedOperator.
+
+    Returns (val_A, val_D, m_used), val_* of shape (m, 3) = value for genotype 0, 1, 2:
+      additive   (g - 2p) / sqrt(2pq)        (HWE standardization)
+      dominance  -p/q, 1, -q/p               (GCTA / Zhu et al. 2015)
+    p is the allele frequency in the data; monomorphic SNPs get zeros in both and are not
+    counted in m_used.
+    """
+    n, m = P.shape
+    cnt = P.code_counts().astype(np.float64)                # (m, 3): individuals with g = 0, 1, 2
+    p = (cnt[:, 1] + 2 * cnt[:, 2]) / (2 * n)
+    used = (p > 0) & (p < 1)
+    pu, qu = p[used], 1 - p[used]
+    val_A, val_D = np.zeros((m, 3)), np.zeros((m, 3))
+    val_A[used] = (np.arange(3)[None, :] - 2 * pu[:, None]) / np.sqrt(2 * pu * qu)[:, None]
+    val_D[used] = np.c_[-pu / qu, np.ones(len(pu)), -qu / pu]
+    return val_A, val_D, int(used.sum())
+
+
+def additive_dominance_kernels(P, chunk_cols=16):
+    """B -> [K_A B, K_D B] on packed genotypes (fastg.CodedOperator), sharing one pass over P.
+
+    K_A = Z Z' / m and K_D = D D' / m with the codes of code_values.  The adjoint pass
+    (sums of B over the individuals with genotype 1 and with genotype 2) does not depend
+    on the coding, so it is done once and used for both Z' B and D' B; then one forward
+    pass each: 3 passes instead of 4.  B of shape (n,) or (n, k); a wide B is processed
+    chunk_cols columns at a time.  Needs the fastg version with CodedOperator.
+    """
+    val_A, val_D, m_used = code_values(P)
+    ZA, ZD = fastg.CodedOperator(P, val_A), fastg.CodedOperator(P, val_D)
+    n = P.n
+
+    def both(B):
+        B = np.asarray(B, dtype=np.float64)
+        B2 = B.reshape(n, -1)
+        KA, KD = np.empty_like(B2), np.empty_like(B2)
+        for a in range(0, B2.shape[1], chunk_cols):
+            Bc = B2[:, a:a + chunk_cols]
+            s1, s2 = ZA.genotype_sums(Bc)                   # shared pass
+            total = Bc.sum(axis=0)
+            KA[:, a:a + chunk_cols] = ZA @ ZA.adjoint_from_sums(s1, s2, total)
+            KD[:, a:a + chunk_cols] = ZD @ ZD.adjoint_from_sums(s1, s2, total)
+        KA /= m_used
+        KD /= m_used
+        return [KA.reshape(B.shape), KD.reshape(B.shape)]
+
+    both.m_used = m_used
+    return both
+
+_DIGIT = ((np.arange(243)[:, None] // 3 ** np.arange(5)[None, :]) % 3).astype(np.int64)   # (243, 5): genotype at position d of a byte
+
+
+@njit(nogil=True, cache=True)
+def _unpack_values(words, cols, val, digit, out):
+    """out[c, i] = val[c, g], g = genotype of person i at SNP cols[c], read from ternary packed words.
+
+    words: (ceil(m / 40), n) uint64; one byte = 5 SNPs as a base-3 number.  val: (len(cols), 3).
+    """
+    n = words.shape[1]
+    tab = np.empty(243, val.dtype)
+    for c in range(cols.shape[0]):
+        j = cols[c]
+        row = words[j // 40]
+        pos = j % 40
+        shift = np.uint64(8 * (pos // 5))
+        d = pos % 5
+        for b in range(243):                                  # value of this SNP for every possible byte
+            tab[b] = val[c, digit[b, d]]
+        for i in range(n):
+            out[c, i] = tab[np.int64((row[i] >> shift) & np.uint64(255))]
+
+
+def unpack_columns(P, cols):
+    """Genotypes of the SNPs cols of a ternary P, as an (n, len(cols)) int8 array."""
+    cols = np.asarray(cols, dtype=np.int64)
+    out = np.empty((len(cols), P.n), dtype=np.int8)
+    _unpack_values(P.words, cols, np.tile(np.arange(3, dtype=np.int8), (len(cols), 1)), _DIGIT, out)
+    return np.ascontiguousarray(out.T)
+
+
+@njit(nogil=True, cache=True)
+def _decode_tile(words, gcols, tabs, a, b, i0, L, Z):
+    """Z[c - a, i] = standardized value of gene SNP c (a <= c < b) for person i0 + i, i < L.
+
+    gcols[c]: column of the SNP in P; tabs[c]: (243,) its standardized value for every possible byte.
+    """
+    for c in range(a, b):
+        j = gcols[c]
+        row = words[j // 40]
+        shift = np.uint64(8 * ((j % 40) // 5))
+        tab = tabs[c]
+        z = Z[c - a]
+        for i in range(L):
+            z[i] = tab[np.int64((row[i0 + i] >> shift) & np.uint64(255))]
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def _gxg_apply(words, gcols, goff, tabs, B, out, Tloc, T, tile, hw, threads, maxg):
+    """out = H (H' B), H = (n, pairs) all within-gene pair products z_j o z_k.  Not scaled by 1/(P c).
+
+    The people are cut into tiles and every thread owns a run of tiles.  For one tile the thread walks through the
+    genes, decodes Z_g for the tile from the packed words and writes the pair products into a (hw, tile) buffer
+    that stays in cache; a full buffer goes to BLAS at once.  Two sweeps over the people, because H' B is a sum
+    over all of them:  1. T = H' B,  2. out = H T.
+    B, out: (n, k) float64.  gcols, tabs: SNP columns and value tables of all genes, one gene after the other;
+    goff: start of every gene in gcols.  Work space: Tloc (threads, pairs, k) and T (pairs, k).  All float64.
+    """
+    n, k = B.shape
+    G = goff.shape[0] - 1
+    npairs = T.shape[0]
+    ntiles = (n + tile - 1) // tile
+    parts = min(threads, ntiles)
+    for p in prange(parts):                                   # sweep 1: T = H' B, one partial sum per thread
+        Z = np.zeros((maxg, tile))                            # Z_g' of one tile
+        Bt = np.zeros((tile, k))                              # the tile's rows of B
+        Hb = np.zeros((hw, tile))                             # pair products of one tile
+        tmp = np.empty((hw, k))
+        Tl = Tloc[p]
+        Tl[:, :] = 0
+        for c in range(p * ntiles // parts, (p + 1) * ntiles // parts):
+            i0 = c * tile
+            L = min(n, i0 + tile) - i0
+            for i in range(L):
+                for q in range(k):
+                    Bt[i, q] = B[i0 + i, q]
+            for i in range(L, tile):                          # last tile: rows past the end count as zero
+                for q in range(k):
+                    Bt[i, q] = 0
+            w = 0                                             # rows of Hb in use
+            pr0 = 0                                           # pair index of Hb[0]
+            for g in range(G):
+                a, b = goff[g], goff[g + 1]
+                mg = b - a
+                _decode_tile(words, gcols, tabs, a, b, i0, L, Z)
+                for j in range(mg - 1):
+                    zj = Z[j]
+                    for kk in range(j + 1, mg):
+                        zk = Z[kk]
+                        hrow = Hb[w]
+                        for i in range(L):
+                            hrow[i] = zj[i] * zk[i]
+                        w += 1
+                        if w == hw:
+                            np.dot(Hb, Bt, tmp)
+                            Tl[pr0:pr0 + w] += tmp
+                            pr0 += w
+                            w = 0
             if w:
-                flush(w)
-            return acc
+                np.dot(Hb[:w], Bt, tmp[:w])
+                Tl[pr0:pr0 + w] += tmp[:w]
+    for pr in prange(npairs):                                 # add the threads up
+        for q in range(k):
+            s = 0.0
+            for p in range(parts):
+                s += Tloc[p, pr, q]
+            T[pr, q] = s
+    for p in prange(parts):                                   # sweep 2: out = H T
+        Z = np.zeros((maxg, tile))
+        Hb = np.zeros((hw, tile))
+        ot = np.empty((tile, k))                              # the tile's rows of out
+        tmp = np.empty((tile, k))
+        for c in range(p * ntiles // parts, (p + 1) * ntiles // parts):
+            i0 = c * tile
+            L = min(n, i0 + tile) - i0
+            ot[:, :] = 0
+            w = 0
+            pr0 = 0
+            for g in range(G):
+                a, b = goff[g], goff[g + 1]
+                mg = b - a
+                _decode_tile(words, gcols, tabs, a, b, i0, L, Z)
+                for j in range(mg - 1):
+                    zj = Z[j]
+                    for kk in range(j + 1, mg):
+                        zk = Z[kk]
+                        hrow = Hb[w]
+                        for i in range(L):
+                            hrow[i] = zj[i] * zk[i]
+                        w += 1
+                        if w == hw:
+                            np.dot(Hb.T, T[pr0:pr0 + w], tmp)
+                            ot += tmp
+                            pr0 += w
+                            w = 0
+            if w:
+                np.dot(Hb[:w].T, T[pr0:pr0 + w], tmp)
+                ot += tmp
+            for i in range(L):
+                for q in range(k):
+                    out[i0 + i, q] = ot[i, q]
 
-        with ThreadPoolExecutor(n_threads) as ex:
-            out = sum(ex.map(part, chunks)) / (2.0 * P * c)
+
+def gxg_kernel(P, gene_sets, c=None, tile=256, hw=96):
+    """Within-gene additive-by-additive kernel as a LinearOperator W, on packed genotypes.  ('GxG')
+
+        W = 1/(P c) * sum_g sum_{j<k} h_jk h_jk',   h_jk = z_j o z_k,   z = (g - 2p) / sqrt(2pq)
+
+    P = number of within-gene SNP pairs, c = c-hat = 1 + (1/P) sum_g sum_{a<b} R_ab s_a s_b (s = mean of z^3)
+    unless c is given.  z uses the allele frequencies of the samples in P.
+    Monomorphic SNPs are dropped from their genes; genes left with < 2 SNPs are dropped.
+    Nothing n-sized is stored besides P: the gene SNPs are decoded from P on every apply, a tile of people at a
+    time (see _gxg_apply).  Everything is float64.  Threads: numba.get_num_threads(); BLAS should be single-threaded.
+
+    P: ternary fastg.PackedGenotypes (no missing calls).  gene_sets: column indices of P, from read_gene_sets.
+    tile: people per tile; hw: pair products per buffer (both sized for the CPU cache).
+    Returns W: (n, n) LinearOperator; W @ B for (n,) or (n, k).  Attributes W.P, W.n_genes, W.c.
+    """
+    if P.base != 3:
+        raise ValueError("gxg_kernel needs the ternary encoding")
+    n = P.n
+    words = P.words
+
+    def setup(cols):
+        cols = np.asarray(cols, dtype=np.int64)
+        Gg = unpack_columns(P, cols)
+        p = Gg.mean(axis=0, dtype=np.float64) / 2
+        ok = (p > 0) & (p < 1)
+        cols, p, Gg = cols[ok], p[ok], Gg[:, ok]
+        if len(cols) < 2:
+            return None
+        Zd = (Gg - 2 * p) / np.sqrt(2 * p * (1 - p))
+        s = (Zd ** 3).mean(axis=0)
+        Zs = Zd @ s
+        cross = (Zs @ Zs - (Zd * Zd).sum(axis=0) @ (s * s)) / n                                # sum_{a != b} R_ab s_a s_b
+        val = (np.arange(3)[None, :] - 2 * p[:, None]) / np.sqrt(2 * p * (1 - p))[:, None]     # (mg, 3): z for g = 0, 1, 2
+        d = (cols % 40) % 5                                                                    # position inside the byte
+        tab = np.take_along_axis(val, _DIGIT[:, d].T, axis=1)                                  # (mg, 243): z for every byte
+        return cols, tab, cross
+
+    with ThreadPoolExecutor(numba.get_num_threads()) as ex:
+        genes = [g for g in ex.map(setup, gene_sets) if g is not None]
+    if not genes:
+        raise ValueError("no gene with >= 2 polymorphic SNPs")
+    m_g = np.array([len(g[0]) for g in genes])
+    goff = np.concatenate([[0], np.cumsum(m_g)]).astype(np.int64)
+    n_pairs = int((m_g * (m_g - 1) // 2).sum())
+    gcols = np.concatenate([g[0] for g in genes])
+    tabs = np.ascontiguousarray(np.concatenate([g[1] for g in genes]))
+    if c is None:
+        c = 1.0 + sum(g[2] for g in genes) / (2.0 * n_pairs)
+        if not c > 0:
+            raise ValueError(f"c-hat = {c!r} is not positive; check the SNP filter")
+    maxg = int(m_g.max())
+    n_genes = len(genes)
+    del genes
+
+    def f(B):
+        B = np.asarray(B, dtype=np.float64)
+        B2 = np.ascontiguousarray(B.reshape(n, -1))
+        k = B2.shape[1]
+        threads = numba.get_num_threads()
+        out = np.empty((n, k))
+        Tloc = np.empty((threads, n_pairs, k))
+        T = np.empty((n_pairs, k))
+        _gxg_apply(words, gcols, goff, tabs, B2, out, Tloc, T, tile, hw, threads, maxg)
+        out /= n_pairs * c
         return out.reshape(B.shape)
 
     W = spla.LinearOperator((n, n), matvec=f, matmat=f, rmatvec=f, rmatmat=f, dtype=np.float64)
-    W.P, W.n_genes, W.rank, W.c = P, len(genes), r_g, c
+    W.P, W.n_genes, W.c = n_pairs, n_genes, c
     return W
-
-def fill_missing_rounded_mean(G, block=4096):
-    """In place: each missing call (-9) of G becomes the rounded mean of its SNP.
-
-    int8 cannot hold the exact mean; the rounded mean keeps G integer.  Done
-    block by block so the temporary arrays stay small.
-    """
-    n, m = G.shape
-    for a in range(0, m, block):
-        g = G[:, a:a + block]
-        obs = g >= 0
-        mu0 = np.where(obs, g, 0).sum(axis=0, dtype=np.int64) / obs.sum(axis=0)
-        i_na, j_na = np.nonzero(~obs)
-        g[i_na, j_na] = np.rint(mu0[j_na]).astype(np.int8)
-    return G
-
-
-def genetic_kernels(G, components=('A', 'D'), block=512, n_threads=1):
-    """Additive and dominance kernels as LinearOperators sharing ONE pass over G.
-
-    'A': K_A = Z Z' / m,  Z = (G - 2p) / sqrt(2pq)   (HWE standardization, p = mean / 2)
-    'D': K_D = D D' / m,  D = GCTA dominance code: g = 0 -> -p/q, 1 -> 1, 2 -> -q/p
-    Returns a list of (n, n) LinearOperators, one per component, in the order given.
-    All operators share one core pass: applying them to the same B (e.g. inside
-    V = sA*KA + sD*KD + se*I) reads G once; later calls with an equal B hit a 1-entry cache.
-    Blocks are split over n_threads threads (set BLAS to 1 thread). Monomorphic SNPs get weight 0.
-    Memory: each thread owns ONE (n, block) float32 buffer, filled in place with the cast
-    block for A and then overwritten with the dominance codes for D, plus one (n, k) float32
-    product buffer; nothing else of size n x block is allocated per block.
-
-    G: (n, m) int8 with no missing calls (fill_missing_rounded_mean first).
-    """
-    if not set(components) <= {'A', 'D'} or len(components) == 0:
-        raise ValueError(f"components must be a non-empty subset of ('A', 'D'), got {components}")
-    n, m = G.shape
-    starts = list(range(0, m, block))
-    chunks = [starts[t::n_threads] for t in range(n_threads)]
-
-    mu = np.empty(m)
-
-    def stats(blocks):
-        for a in blocks:
-            mu[a:a + block] = G[:, a:a + block].mean(axis=0, dtype=np.float64)
-
-    with ThreadPoolExecutor(n_threads) as ex:
-        list(ex.map(stats, chunks))
-
-    used = (mu > 0) & (mu < 2)
-    m_used = int(used.sum())
-    p = np.where(used, mu / 2, 0.5)
-    q = 1 - p
-    w = np.zeros(m)
-    w[used] = 1.0 / np.sqrt(2 * p[used] * q[used])
-    tab = np.zeros((3, m), dtype=np.float32)
-    tab[0, used] = -p[used] / q[used]
-    tab[1, used] = 1.0
-    tab[2, used] = -q[used] / p[used]
-
-    do_A = 'A' in components
-    do_D = 'D' in components
-
-    def core(B2):                                       # (n, k) float64 -> {c: K_c B}
-        k = B2.shape[1]
-        B32 = B2.astype(np.float32)
-        colsum = B2.sum(axis=0)
-
-        def part(blocks):
-            acc_A = np.zeros((n, k)) if do_A else None
-            corr_A = np.zeros(k) if do_A else None
-            acc_D = np.zeros((n, k)) if do_D else None
-            buf = np.empty((n, block), dtype=np.float32, order='F')    # one block buffer
-            tmp = np.empty((n, k), dtype=np.float32)                   # one product buffer
-            for a in blocks:
-                Gb = G[:, a:a + block]
-                nb = Gb.shape[1]
-                bb = buf[:, :nb]
-                if do_A:
-                    np.copyto(bb, Gb)                                  # int8 -> float32 in place
-                    wb, mb = w[a:a + block], mu[a:a + block]
-                    WC = (bb.T @ B32 - mb[:, None] * colsum[None, :]) * (wb * wb)[:, None]
-                    np.matmul(bb, WC.astype(np.float32), out=tmp)
-                    acc_A += tmp
-                    corr_A += mb @ WC
-                if do_D:
-                    for j in range(nb):                                # overwrite buf with D codes
-                        np.take(tab[:, a + j], Gb[:, j], out=bb[:, j], mode='clip')
-                    np.matmul(bb, bb.T @ B32, out=tmp)
-                    acc_D += tmp
-            return acc_A, corr_A, acc_D
-
-        with ThreadPoolExecutor(n_threads) as ex:
-            parts = list(ex.map(part, chunks))
-        res = {}
-        if do_A:
-            res['A'] = (sum(t[0] for t in parts) - sum(t[1] for t in parts)[None, :]) / m_used
-        if do_D:
-            res['D'] = sum(t[2] for t in parts) / m_used
-        return res
-
-    cache = {'B': None, 'res': None}
-
-    def apply(B2):
-        hit = (cache['B'] is not None and cache['B'].shape == B2.shape
-               and np.array_equal(cache['B'], B2))
-        if not hit:
-            cache['B'] = B2.copy()
-            cache['res'] = core(B2)
-        return cache['res']
-
-    def make_op(c):
-        def f(B):
-            B = np.asarray(B, dtype=np.float64)
-            return apply(B.reshape(n, -1))[c].reshape(B.shape).copy()
-        return spla.LinearOperator((n, n), matvec=f, matmat=f, rmatvec=f, rmatmat=f, dtype=np.float64)
-
-    return [make_op(c) for c in components]

@@ -6,32 +6,31 @@
 #
 #     bash MCREML_pipeline.sh
 #
-# One job: read int8 genotype (HM3 SNPs) + phenotype + covariates,
+
 # fit the variance components in COMPONENTS (A, D, GxG) plus s2e, with every
 # kernel product computed on the fly (multithreaded),
 # write one-row TSV $DIR/<TRAIT>_<chr label>_<components>.tsv
 set -u
 
 # ------------------------------------------------------------- parameters
-TRAIT=body_BMIz          # name of $PHEN_DIR/<TRAIT>.phen
-CHROMS="22"     # all chromosomes: CHROMS="$(seq 1 22)"
-COMPONENTS="A"     # subset of A D GxG, in this order (E is always included)
-NMC=100                  # Hutchinson probes, fine phase
+TRAIT=body_HEIGHTz       # name of $PHEN_DIR/<TRAIT>.phen
+CHROMS="$(seq 1 22)"     # all chromosomes: CHROMS="$(seq 1 22)"
+COMPONENTS="A D GxG"    # subset of A D GxG, in this order (E is always included)
+NMC=55                  # Hutchinson probes, fine phase
 NMC_COARSE=15            # Hutchinson probes, coarse phase
-SEED=1
+SEED=5
 GXG_RANK=9999            # rank r of the GxG kernel; 9999 = exact
 
 VERBOSE=--verbose        # set to "" to drop the AI-REML trace
 
 # -------------------------------------------------------------- resources
-# int8 G = n x m bytes.  100K samples: chr22 ~1.7 GB, chr1-22 ~117 GB
-# (whole genome: MEM=180G, CPUS=32, NODE=compute-0-30, TIME=7-00:00:00)
+
 # CPUS is also the number of threads for the kernel products.
-PARTITION=dbgap
+PARTITION=dbgap-mzhang
 CPUS=16
-MEM=80G
-TIME=4-00:00:00
-NODE=compute-0-30                  # pin a node, e.g. NODE=compute-0-30; "" = any node
+MEM=120G
+TIME=2-00:00:00
+NODE=compute-0-16                  # pin a node, e.g. NODE=compute-0-30; "" = any node
 
 # ------------------------------------------------------------------- data
 # Compute-node paths.  GENO_DIR holds ukb_imp_chr{c}_v3.{pgen,pvar,psam};
@@ -45,7 +44,7 @@ GENE_DIR=/dbgap/martinzh_ukb16549/ziyanzha/Genotype/UKBimp_337K_HM3/gxg_gene_tab
 # CODE is the HEAD-NODE path: sbatch reads run_MCREML.sh here at submit
 # time.  DIR exists on compute nodes only.
 CODE=/home/ziyanzha/Pipeline_Code_ADGXG_advance
-DIR=/dbgap/martinzh_ukb16549/ziyanzha/results/MCREML_real/$(basename $GENO_DIR)
+DIR=/dbgap/martinzh_ukb16549/ziyanzha/results/MCREML_mailman
 LOG=$DIR/logs
 
 # chr label, must match the name run_MCREML.py writes: chr22 or chr1-22
@@ -57,7 +56,7 @@ RUN=${TRAIT}_${CHR}_${COMP}
 
 # The log directory lives on the compute nodes and must exist before the job
 # starts, or Slurm cannot open the job's output file.
-if srun -p $PARTITION --mem=1G -c 1 --chdir=/tmp mkdir -p $LOG; then
+if srun -p dbgap,dbgap-mzhang --mem=100M -c 1 --time=2 --chdir=/tmp mkdir -p $LOG; then
     :
 else
     echo "ERROR: could not create $LOG on a compute node" >&2
